@@ -17,7 +17,7 @@ import { apply, __test } from '../lib/index.js'
 
 import { createSession } from './session-fixture.mjs'
 
-const { START, END, REOPEN, buildTranscript, normalizeSettings, resolveEffort } = __test
+const { START, END, REOPEN, buildTranscript, normalizeSettings, resolveEffort, formatDuration } = __test
 
 /** 等待条件成立（默认 2s）。 */
 async function waitFor(predicate, timeoutMs = 2000) {
@@ -28,8 +28,12 @@ async function waitFor(predicate, timeoutMs = 2000) {
   }
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
 /** 造一个只提供 commands/llm/effect/logger（可选 tools）的 ctx。 */
-function createHost(streamFactory, extra = {}) {
+function createHost(streamFactory, extra = {}, config = {}) {
   const commands = new Map()
   const disposers = []
   const ctx = {
@@ -49,7 +53,7 @@ function createHost(streamFactory, extra = {}) {
     get() { return undefined },
     ...extra,
   }
-  apply(ctx, {})
+  apply(ctx, config)
   return {
     ctx,
     commands,
@@ -299,6 +303,294 @@ test('有 ctx.tools 时旁支调用能自己用工具，并把工具结果接回
   host.dispose()
 })
 
+// ── 超时语义：无进展才中止，总时长只做兜底 ───────────────────────────────
+
+test('持续有 chunk 的活跃流不会被空闲超时误杀（每个 chunk 续期）', async () => {
+  const session = await createSession('btw-idle-reset')
+  const host = createHost(async function* stream(options) {
+    for (let i = 0; i < 10; i += 1) {
+      await sleep(40)
+      if (options.signal.aborted) throw new Error('aborted')
+      yield { type: 'text-delta', index: 0, text: String(i) }
+    }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, {}, { idleTimeoutMs: 300, timeoutMs: 5000 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '流还在出吗？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(end.error, undefined, '总耗时超过 idleTimeoutMs 但一直有 chunk，不应超时')
+  assert.equal(end.answer, '0123456789')
+  host.dispose()
+})
+
+test('连续无流式进展：按空闲超时中止，半截回答不落盘', async () => {
+  const session = await createSession('btw-idle-stall')
+  const host = createHost(async function* stream(options) {
+    yield { type: 'text-delta', index: 0, text: '半截回答' }
+    await new Promise((_, reject) => {
+      if (options.signal.aborted) return reject(new Error('aborted'))
+      options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    })
+  }, {}, { idleTimeoutMs: 100, timeoutMs: 5000 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '卡住了吗？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(end.error, '旁支回答超时（无进展 100 毫秒）')
+  assert.equal(end.answer, undefined, '超时不能把半截文本当成完整回答')
+  host.dispose()
+})
+
+test('第一个 chunk 之前卡住也会触发空闲超时（计时器先于流启动）', async () => {
+  const session = await createSession('btw-idle-first-chunk')
+  const host = createHost(async function* stream(options) {
+    await new Promise((_, reject) => {
+      if (options.signal.aborted) return reject(new Error('aborted'))
+      options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    })
+  }, {}, { idleTimeoutMs: 100, timeoutMs: 5000 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '有响应吗？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  assert.equal(records(session, END)[0].error, '旁支回答超时（无进展 100 毫秒）')
+  host.dispose()
+})
+
+test('活跃流也会被总时长上限兜底中止，而不是记成空闲超时', async () => {
+  const session = await createSession('btw-total-cap')
+  let abortedAt
+  const host = createHost(async function* stream(options) {
+    options.signal.addEventListener('abort', () => { abortedAt = Date.now() }, { once: true })
+    for (let i = 0; i < 30; i += 1) {
+      await sleep(20)
+      if (options.signal.aborted) {
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'aborted', code: 'ABORTED' } } }
+        return
+      }
+      yield { type: 'text-delta', index: 0, text: String(i) }
+    }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, {}, { idleTimeoutMs: 1000, timeoutMs: 150 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '会一直跑吗？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(end.error, '旁支回答超时（总时长 150 毫秒）')
+  assert.equal(end.answer, undefined)
+  assert.ok(abortedAt !== undefined, '总时长到期必须调用 controller.abort()')
+  host.dispose()
+})
+
+test('工具执行时间不计入空闲超时', async () => {
+  const session = await createSession('btw-tool-pause-idle')
+  let rounds = 0
+  const host = createHost(async function* stream(options) {
+    rounds += 1
+    if (rounds === 1) {
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'slow_tool', argumentsDelta: '{}' }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
+    yield { type: 'text-delta', index: 0, text: '工具之后的回答' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, {
+    tools: {
+      schemas: () => [{ name: 'slow_tool', description: 'slow', parameters: {} }],
+      execute: async ({ calls }) => {
+        await sleep(250)
+        return {
+          results: calls.map(call => ({
+            callId: call.id,
+            result: { content: [{ type: 'text', text: 'done' }], isError: false },
+          })),
+          additionalContexts: [],
+          concluded: false,
+        }
+      },
+    },
+  }, { idleTimeoutMs: 100, timeoutMs: 3000 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '慢工具会不会把旁支判超时？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(end.error, undefined, '工具跑了 250ms 大于 idle 100ms，不应触发空闲超时')
+  assert.equal(end.answer, '工具之后的回答')
+  host.dispose()
+})
+
+test('工具执行期间撞到总时长上限：立即中止，不再发下一轮模型请求', async () => {
+  const session = await createSession('btw-tool-total-cap')
+  const rounds = []
+  let toolSignal
+  const host = createHost(async function* stream(options) {
+    rounds.push(options)
+    if (rounds.length === 1) {
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'slow_tool', argumentsDelta: '{}' }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
+    yield { type: 'text-delta', index: 0, text: '不应该再问模型' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, {
+    tools: {
+      schemas: () => [{ name: 'slow_tool', description: 'slow', parameters: {} }],
+      execute: async ({ calls, signal }) => {
+        toolSignal = signal
+        await sleep(200)
+        return {
+          results: calls.map(call => ({
+            callId: call.id,
+            result: { content: [{ type: 'text', text: 'done' }], isError: false },
+          })),
+          additionalContexts: [],
+          concluded: false,
+        }
+      },
+    },
+  }, { idleTimeoutMs: 1000, timeoutMs: 120 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '总时限包含工具时间吗？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(end.error, '旁支回答超时（总时长 120 毫秒）')
+  assert.equal(rounds.length, 1, '工具返回后已经超时，不应再发第二轮模型请求')
+  assert.equal(toolSignal.aborted, true, '总时长到期必须 abort 正在执行的工具信号')
+  host.dispose()
+})
+
+test('工具返回后的第二轮模型会重新武装空闲计时', async () => {
+  const session = await createSession('btw-second-round-idle')
+  let rounds = 0
+  const host = createHost(async function* stream(options) {
+    rounds += 1
+    if (rounds === 1) {
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'read_file', argumentsDelta: '{"path":"a.txt"}' }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
+    yield { type: 'text-delta', index: 0, text: '第二轮半截' }
+    await new Promise((_, reject) => {
+      if (options.signal.aborted) return reject(new Error('aborted'))
+      options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    })
+  }, {
+    tools: {
+      schemas: () => [{ name: 'read_file', description: 'read', parameters: {} }],
+      execute: async ({ calls }) => ({
+        results: calls.map(call => ({
+          callId: call.id,
+          result: { content: [{ type: 'text', text: '42' }], isError: false },
+        })),
+        additionalContexts: [],
+        concluded: false,
+      }),
+    },
+  }, { idleTimeoutMs: 120, timeoutMs: 1000 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '工具之后的第二轮呢？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(rounds, 2)
+  assert.equal(end.error, '旁支回答超时（无进展 120 毫秒）')
+  assert.equal(end.answer, undefined)
+  host.dispose()
+})
+
+test('工具忽略 abort 且永不返回：总时长到期仍写超时记录并结束调用', async () => {
+  const session = await createSession('btw-tool-hang')
+  let rounds = 0
+  let toolSignal
+  const host = createHost(async function* stream() {
+    rounds += 1
+    yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+    yield { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'hang_tool', argumentsDelta: '{}' }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  }, {
+    tools: {
+      schemas: () => [{ name: 'hang_tool', description: 'never returns', parameters: {} }],
+      execute: async ({ signal }) => {
+        toolSignal = signal
+        await new Promise(() => {})
+      },
+    },
+  }, { idleTimeoutMs: 1000, timeoutMs: 100 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '工具卡死了会怎样？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(end.error, '旁支回答超时（总时长 100 毫秒）')
+  assert.equal(end.answer, undefined)
+  assert.equal(rounds, 1)
+  assert.equal(toolSignal.aborted, true)
+  host.dispose()
+})
+
+test('空闲超时先触发后，更晚到的总时长/正常 finish 不能改写超时原因', async () => {
+  const session = await createSession('btw-first-timeout-wins')
+  const host = createHost(async function* stream() {
+    // 模拟不响应 abort 的流：空闲超时先触发，总时长随后也到期，最后才正常收尾。
+    await sleep(250)
+    yield { type: 'text-delta', index: 0, text: '迟到正文' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, {}, { idleTimeoutMs: 80, timeoutMs: 150 })
+
+  await host.commands.get('btw').handler({
+    agent: createAgent(session),
+    rawInput: '谁先超时？',
+    signal: new AbortController().signal,
+  })
+  await waitFor(() => records(session, END).length === 1)
+
+  const [end] = records(session, END)
+  assert.equal(end.error, '旁支回答超时（无进展 80 毫秒）', '必须是先触发的空闲超时')
+  assert.equal(end.answer, undefined, '超时后正常收尾也不能把半截正文当成回答')
+  host.dispose()
+})
+
 
 // ── 输出上限 / reasoning effort ──────────────────────────────────────────
 // 现场故障：继承主会话的 effort=max + maxOutputTokens=1500，推理先吃光预算，
@@ -427,6 +719,13 @@ test('默认参数：effort 继承会话、上限 16384；显式档位原样下�
   const defaults = normalizeSettings({})
   assert.equal(defaults.reasoningEffort, 'inherit')
   assert.equal(defaults.maxOutputTokens, 16384)
+  assert.equal(defaults.idleTimeoutMs, 120_000)
+  assert.equal(defaults.timeoutMs, 600_000, '总时长兜底默认 10 分钟')
+  assert.equal(normalizeSettings({ idleTimeoutMs: 0 }).idleTimeoutMs, 120_000, '非法 idle 超时退回默认')
+  assert.equal(normalizeSettings({ timeoutMs: -1 }).timeoutMs, 600_000, '非法总时长退回默认')
+  assert.equal(formatDuration(120_000), '120 秒')
+  assert.equal(formatDuration(600_000), '600 秒')
+  assert.equal(formatDuration(100), '100 毫秒')
   assert.equal(
     resolveEffort(defaults, { provider: 'p', model: 'm', reasoningEffort: 'max' }),
     'max',

@@ -46,6 +46,8 @@ dsh plugin --profile web add --ignore-scripts --save-exact \
 
 包自带 `cordis.patch.yml`；管理器将其登记到目标 Profile 的依赖和 bundle 列表，重启后仍会加载。插件管理器运行环境需要能找到 `pnpm`；独立 systemd 安装任务应显式提供正确 PATH。运行时注入只用于开发，不能代替持久安装。
 
+若目标 Profile 以 `link:` 方式安装本地目录（如 `"dsh-btw": "link:<安装目录>"`），不要执行 `plugin add`（会改变依赖形态并要求重启）：按本包 `files` 清单同步 `lib/`、`cordis.patch.yml`、`dsh.plugin.json`、`README.md`、`LICENSE` 到链接目标，再通过插件管理器重新应用或触发 Profile 重算热重载。宿主代码变更需经过 HMR/reconcile 生效，Client 半部变更需刷新页面；如果实际服务入口不是 PATH 上的 `dsh`（例如 systemd 指定了 `DSH_BIN`），用对应的 DSH 入口执行 `plugin` 命令。
+
 宿主必须与插件共享同一套 DSH SDK。0.2.x 的 `dsh-session` 同时提供 Session 与 `appendPluginRecord`/`pluginRecordOf`；0.3 把三者一起移到了 `dsh-session-store`。插件按 session-store → session 的顺序动态选择 helper，声明了四个 peer，但不会替宿主安装/链接它们：链接安装（`link:`）必须让插件解析到的 `@deepseek-ai/dsh-*` 与宿主是同一份，否则 helper 的 `instanceof Session` 检查会以 `Receiver must be an instance of class Session` 拒绝写入。不要将测试容器的 `node_modules` 打入安装包；两份 SDK 即使版本相同也可能因类私有身份不同而拒绝写入记录。通过 DSH 官方加载器运行，并在安装后验证真实命令，不能只凭 tgz 生成成功认定安装可用。
 
 当前包为私有分发包，不发布到 npm。修改本插件后重新构建并安装新包，再重启目标 DSH。开发机器原有的本地插件安装不会随着仓库提交自动改变。
@@ -70,7 +72,8 @@ AA Bridge 仅在原生 registry 注册了 `btw` 时暴露命令。start/end 更�
 | --- | --- | --- |
 | `maxOutputTokens` | 16384 | 输出 token 上限，含 reasoning；撞上限但有正文时交截断回复 |
 | `reasoningEffort` | `inherit` | 默认继承会话请求头的档位（主会话 `max` 就发 `max`）；也可显式写 `off`/`low`/`medium`/`high`/`xhigh`/`max` 覆盖 |
-| `timeoutMs` | 120000 | 超时后记录错误 |
+| `idleTimeoutMs` | 120000 | 连续这么久没有流式进展（无 chunk）才中止；每个 chunk 重置，工具执行不计入 |
+| `timeoutMs` | 600000 | 整次旁支调用的总时长兜底上限（上下文 + 多轮模型 + 工具） |
 | `maxConcurrent` | 3 | 本插件实例的并发旁支数 |
 | `maxToolSteps` | 6 | 工具循环步数上限（0 步 = 纯问答） |
 | `maxTranscriptMessages` | 30 | 最近消息数 |
@@ -87,12 +90,15 @@ AA Bridge 仅在原生 registry 注册了 `btw` 时暴露命令。start/end 更�
 | `maxCurrentReasoningChars` | 2000 | live reasoning 尾部预算 |
 | `includeReasoning` | true | 是否把 assistant reasoning 摘要放入旁支上下文 |
 
+升级迁移：旧版只有 `timeoutMs`（默认 120000，含义是整次超时）。升级后若 Profile 仍显式保留 `timeoutMs: 120000`，它现在只是总时长兜底，活跃流超过 120 秒仍会中止；请删除旧的 `timeoutMs` 覆盖以使用新默认 600000，或同时配置更大的 `timeoutMs`。新增的 `idleTimeoutMs` 默认 120000；如确需保留旧的 120 秒总上限，可保留 `timeoutMs: 120000` 并把 `idleTimeoutMs` 设为不小于它。
+
 路由优先取最近一次 `request/header`，然后取 agent options 和全局默认模型。选择模型后尚未发过主消息时，最近请求头可能仍是旧路由。
 
 reasoning effort 默认 `inherit`：与会话请求头同档，主会话 `max` 旁支就发 `max`，插件不为了「快」偷偷降档。`maxOutputTokens` 是**含 reasoning** 的总预算，所以它与档位必须配套：旧版固定 1500 + 继承 `max`，推理先把预算吃光、正文 0 字，整轮结果被丢成一句「达到 maxOutputTokens 上限」（实测 deepseek-flash 跑 42 s 就是这个结局）。现在上限提到 16384；effort=max + 14 k 上下文实测一次回答实际输出 1.4 k–2.1 k token，余量充足且正常回答仍然很短。
 
 失败处理：
 
+- 超时：分两种，`旁支回答超时（无进展 N 秒）` 是流空闲看门狗触发，`旁支回答超时（总时长 N 秒）` 是整次调用撞到总时长兜底（配置小于 1000ms 时文案用毫秒）；半截回答不落盘，活跃生成的 reasoning 不会因为总耗时超过 120 秒被当成超时；先触发的看门狗决定超时原因，总时长兜底触发时也会中止正在执行的工具；
 - 撞上限但已有正文：正文照常落盘，回答尾部标注 `maxOutputTokens=<N> 上限，回答已截断`，记录里带 `truncated: true`；
 - 撞上限且正文为空（推理吃光预算）：**不换档、不重试**，记错误并在错误里带上限值和当次 `usage`，提示调大 `maxOutputTokens`；
 - provider 不认这个档位（`UNSUPPORTED_REASONING_EFFORT`）：摘掉 effort 走 provider 默认重试一次——把调用修好，而不是替用户降档。
