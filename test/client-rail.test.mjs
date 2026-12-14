@@ -205,7 +205,7 @@ function makeFakeDom({ sessionId = 's1', marks = [], clip = { top: 90, bottom: 1
   }
 }
 
-function boot({ dom, raf = false } = {}) {
+function boot({ dom, raf = false, origin } = {}) {
   let factory
   const runtime = createRuntime()
   const rafQueue = []
@@ -215,6 +215,7 @@ function boot({ dom, raf = false } = {}) {
     innerHeight: 800,
     sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
   }
+  if (origin !== undefined) globalThis.window.location = { origin }
   if (dom !== undefined) {
     globalThis.document = dom.document
     globalThis.getComputedStyle = dom.getComputedStyle
@@ -553,7 +554,66 @@ const node = (btwId, anchorSeq, status = 'answer', question = '问题 ' + btwId)
   runtimeDock.unmount()
 }
 
-/* ── 9. 源码级约束：不隐藏/不接管官方轨（dsh-node-nav 已下线，不引入） ────── */
+/* ── 9. host 全量历史：分页窗口外的旧旁支也出圆点，点开能显示历史答案 ──── */
+{
+  const dom = makeFakeDom({
+    sessionId: 's1',
+    marks: [
+      { label: '跳转到第 1 轮', index: 0, rect: { left: 12, top: 100, width: 28, height: 10 } },
+      { label: '跳转到第 2 轮', index: 1, rect: { left: 12, top: 110, width: 28, height: 10 } },
+      { label: '跳转到第 3 轮', index: 2, rect: { left: 12, top: 120, width: 28, height: 10 } },
+    ],
+  })
+  const outline = [{ turn: 1, seq: 0 }, { turn: 2, seq: 10 }, { turn: 3, seq: 20 }]
+  // 已加载窗口里只有 turn 3 的新旁支 b3；b1/b2 在分页窗口外的历史里。
+  const loadedNode = node('b3', 25, 'answer', '问题三')
+  const chat = { nodes: new Map([['b3', loadedNode]]), navigation: { items: () => [] } }
+  const remotePayload = {
+    items: [
+      { btwId: 'b1', anchorSeq: 11, question: '旧问题一', status: 'answer', answer: '旧答案一', startedAt: 111, elapsedMs: 100 },
+      { btwId: 'b2', anchorSeq: 12, question: '旧问题二', status: 'answer', answer: '旧答案二', startedAt: 112, elapsedMs: 200 },
+    ],
+  }
+  const calls = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    calls.push(String(url))
+    return { ok: true, json: async () => remotePayload }
+  }
+  const B = boot({ dom, origin: 'https://example.test' })
+  const useConversation = selector => selector({ views: new Map([['chat', chat]]) })
+  const useProjection = key => (key === 'turnOutline' ? outline : undefined)
+  const probed = B.dock.component({ sessionId: 's1', useConversation, useProjection })
+  const dock = B.runtime.mount(probed.type, { sessionId: 's1', useConversation, useProjection })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(calls.length, 1, '按当前 sessionId 拉取全量旁支历史')
+  assert.ok(calls[0].includes('/plugins/dsh-btw/api/rail?sessionId=s1'))
+  assert.deepEqual(B.api.list().map(i => [i.btwId, i.anchorTurn]), [['b1', 2], ['b2', 2], ['b3', 3]])
+  assert.ok(
+    collect(dock.settled()).some(n => n.props?.className === 'dsh-btw-q' && String(n.props.children).includes('问题三')),
+    '默认浮条仍只跟随已加载窗口里的最新旁支，不因历史拉取凭空弹出旧浮条',
+  )
+  const rail = B.runtime.mount(B.overlay.component, {})
+  const buttons = collect(rail.settled()).filter(n => n.props?.['data-dsh-btw-marker'] !== undefined)
+  assert.deepEqual(buttons.map(b => b.props['data-dsh-btw-turn']).sort(), [2, 3], '窗口外的旧旁支也显示在对应 turn')
+  const turn2 = buttons.find(b => b.props['data-dsh-btw-turn'] === 2)
+  assert.equal(turn2.props['data-dsh-btw-count'], 2, '历史 turn 2 的两条旁支聚合在一个圆点上')
+  turn2.props.onClick()
+  const menu = collect(rail.settled()).find(n => n.props?.['data-dsh-btw-menu'] === 2)
+  assert.ok(menu, '点击历史圆点弹出历史旁支列表')
+  const itemB1 = collect(menu).find(n => n.props?.['data-dsh-btw-menu-item'] === 'b1')
+  assert.ok(itemB1)
+  itemB1.props.onClick()
+  assert.equal(B.api.selected(), 'b1')
+  const dockNodes = collect(dock.settled())
+  assert.ok(dockNodes.some(n => n.props?.className === 'dsh-btw-q' && String(n.props.children).includes('旧问题一')), '选中历史旁支后浮条显示其问题')
+  assert.ok(dockNodes.some(n => n.props?.className === 'dsh-btw-a-body is-plain' && String(n.props.children).includes('旧答案一')), '并显示其历史答案')
+  rail.unmount()
+  dock.unmount()
+  globalThis.fetch = originalFetch
+}
+
+/* ── 10. 源码级约束：不隐藏/不接管官方轨（dsh-node-nav 已下线，不引入） ────── */
 {
   assert.ok(!/require\(\s*['"]dsh-node-nav|window\.__dshNodeNav/.test(source), 'client.js 不依赖已下线的 dsh-node-nav')
   assert.ok(!/installOfficialRailOverride|display\s*:\s*none\s*!important[^`]*_frame/.test(source), '不隐藏官方轨')
